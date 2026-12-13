@@ -69,7 +69,7 @@ inline int msb(U64 b) {
 }
 
 inline U64 popLSB(U64& b) {
-    U64 t = b & -b;
+    U64 t = b & (~b + 1ULL);
     b &= b - 1;
     return t;
 }

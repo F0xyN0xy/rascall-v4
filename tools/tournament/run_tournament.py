@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Round-robin UCI tournament runner for Rascall and other UCI engines."""
 
 from __future__ import annotations
@@ -28,21 +27,33 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STOCKFISH = Path(os.environ["STOCKFISH_PATH"]).expanduser() if os.environ.get("STOCKFISH_PATH") else None
-DEFAULT_V4_CANDIDATES = (
-    ROOT / "build" / "Release" / "rascall-v4.exe",
-    ROOT / "build" / "rascall-v4.exe",
-    ROOT / "rascall-v4.exe",
-)
+DEFAULT_RELEASE_DIR = ROOT / "build-msvc" / "Release"
 
 
-def discover_engines() -> dict[str, Path]:
+def discover_engines(release_dir: Path) -> dict[str, Path]:
+    """Discover versioned Rascall executables without picking up test binaries."""
     engines: dict[str, Path] = {}
-    for candidate in DEFAULT_V4_CANDIDATES:
-        if candidate.is_file():
-            engines["Rascall V4"] = candidate
-            break
+    if release_dir.is_dir():
+        candidates = sorted(release_dir.glob("rascall-v*.exe"), key=lambda p: p.name.lower())
+        for candidate in candidates:
+            stem = candidate.stem
+            suffix = stem[len("rascall-"):] if stem.lower().startswith("rascall-") else ""
+            # The filename pattern is rascall-v*.exe, so the version
+            # suffix begins with "v" (for example, "v4" or "v4-baseline").
+            if (not suffix.lower().startswith("v")
+                    or len(suffix) < 2
+                    or not suffix[1].isdigit()
+                    or "test" in stem.lower()):
+                continue
+            parts = stem.replace("_", "-").split("-")
+            label_parts = []
+            for part in parts:
+                label_parts.append(part.upper() if part.lower().startswith("v") and part[1:].isdigit()
+                                   else part.capitalize())
+            label = " ".join(label_parts)
+            engines[label] = candidate.resolve()
     if DEFAULT_STOCKFISH and DEFAULT_STOCKFISH.is_file():
-        engines["Stockfish 19"] = DEFAULT_STOCKFISH
+        engines["Stockfish 19"] = DEFAULT_STOCKFISH.resolve()
     return engines
 
 
@@ -118,12 +129,23 @@ def configure_engine(engine: chess.engine.SimpleEngine, hash_mb: int) -> None:
     for option, value in (
         ("UseBook", False),
         ("OwnBook", False),
+        ("UseOpponentModel", False),
         ("Hash", hash_mb),
     ):
         if option in engine.options:
             supported[option] = value
     if supported:
         engine.configure(supported)
+
+
+def shutdown_engine(engine: chess.engine.SimpleEngine, name: str) -> None:
+    """Best-effort shutdown that must not invalidate completed tournament games."""
+    try:
+        engine.quit()
+    except Exception as exc:
+        # An engine may already have exited after its final response. This is a
+        # cleanup warning, not a failed game or a failed tournament pairing.
+        print(f"Warning: could not cleanly stop {name}: {type(exc).__name__}: {exc!r}", file=sys.stderr)
 
 
 def score_text(info: Mapping[str, Any], pov: chess.Color) -> str:
@@ -143,19 +165,30 @@ def pv_text(info: Mapping[str, Any]) -> str:
     return " ".join(move.uci() for move in pv[:12])
 
 
-def open_engine(name: str, path: Path, hash_mb: int) -> chess.engine.SimpleEngine:
+def open_engine(name: str, path: Path, hash_mb: int, startup_timeout: float) -> chess.engine.SimpleEngine:
     if not path.is_file():
         raise SystemExit(f"Engine executable not found: {name}: {path}")
+    engine: chess.engine.SimpleEngine | None = None
     try:
         resolved = path.resolve()
         working_directory = ROOT if ROOT == resolved or ROOT in resolved.parents else path.parent
         engine = chess.engine.SimpleEngine.popen_uci(
-            [str(path)], cwd=str(working_directory), timeout=10.0
+            [str(path)], cwd=str(working_directory), timeout=startup_timeout
         )
         configure_engine(engine, hash_mb)
         return engine
     except Exception as exc:
-        raise SystemExit(f"Could not start UCI engine {name} ({path}): {exc}") from exc
+        # If configuration fails after the process starts, shut it down here.
+        # Otherwise a failed startup can leave a child process alive at exit.
+        if engine is not None:
+            try:
+                shutdown_engine(engine, name)
+            except Exception:
+                pass
+        raise SystemExit(
+            f"Could not start UCI engine {name} ({path}): "
+            f"{type(exc).__name__}: {exc!r}"
+        ) from exc
 
 
 def play_game(
@@ -265,28 +298,31 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run reproducible round-robin matches between UCI chess engines."
     )
+    parser.add_argument("--release-dir", type=Path, default=DEFAULT_RELEASE_DIR,
+                        help="Directory scanned for rascall-v*.exe files (default: build-msvc/Release).")
     parser.add_argument("--engine-config", type=Path, help="JSON object of engine names to executable paths.")
     parser.add_argument("--engine", action="append", type=parse_engine_argument, default=[], metavar="NAME=PATH")
     parser.add_argument("--games-per-pair", type=int, default=20, help="Games per matchup; even values balance colors.")
     parser.add_argument("--tc", type=float, default=180.0, help="Base clock in seconds (default: 180).")
     parser.add_argument("--inc", type=float, default=5.0, help="Increment in seconds (default: 5).")
     parser.add_argument("--hash", type=int, default=128, dest="hash_mb", help="Hash size in MB when supported.")
+    parser.add_argument("--startup-timeout", type=float, default=60.0, help="Seconds allowed for each engine UCI handshake (default: 60).")
     parser.add_argument("--max-plies", type=int, default=300, help="Stop exceptionally long games after this many plies.")
     parser.add_argument("--opening-plies", type=int, default=8, help="Random legal opening plies when no PGN is supplied.")
     parser.add_argument("--opening-pgn", type=Path, help="PGN file used as a source of opening positions.")
     parser.add_argument("--seed", type=int, default=20261112, help="Random seed for reproducibility.")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "tournament-results")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "tournaments" / "results")
     parser.add_argument("--list-engines", action="store_true", help="List engines found from defaults/config and exit.")
     args = parser.parse_args()
 
-    if args.games_per_pair < 1 or args.tc <= 0 or args.inc < 0:
-        parser.error("games-per-pair and tc must be positive; inc cannot be negative.")
-    if args.hash_mb < 1 or args.max_plies < 1 or args.opening_plies < 0:
-        parser.error("hash and max-plies must be positive; opening-plies cannot be negative.")
+    if args.games_per_pair < 2 or args.games_per_pair % 2 != 0 or args.tc <= 0 or args.inc < 0:
+        parser.error("games-per-pair must be a positive even number (for color-reversed opening pairs); tc must be positive and inc cannot be negative.")
+    if args.hash_mb < 1 or args.max_plies < 1 or args.opening_plies < 0 or args.startup_timeout <= 0:
+        parser.error("hash, max-plies, and startup-timeout must be positive; opening-plies cannot be negative.")
     if args.opening_pgn and not args.opening_pgn.is_file():
         parser.error(f"Opening PGN not found: {args.opening_pgn}")
 
-    engines = discover_engines()
+    engines = discover_engines(args.release_dir.expanduser())
     if args.engine_config:
         engines.update(load_engine_config(args.engine_config))
     for name, path in args.engine:
@@ -306,8 +342,8 @@ def main() -> int:
                 print(f"  {name}: {path}")
         else:
             print("  None")
-        print("\nRascall V4 was not found in the default build locations, and Stockfish was not found.")
-        print("Set STOCKFISH_PATH in this PowerShell session and pass --engine for any executable")
+        print(f"\nNo Rascall executables were found in {args.release_dir}, and Stockfish was not found.")
+        print("Place versioned rascall-v*.exe files in the release directory or pass --engine for any executable")
         print("whose location differs from the runner's defaults. Use --list-engines to diagnose.")
         return 2
     missing = [(name, path) for name, path in engines.items() if not path.is_file()]
@@ -322,6 +358,9 @@ def main() -> int:
     csv_path = args.output_dir / f"results-{stamp}.csv"
     moves_path = args.output_dir / f"moves-{stamp}.jsonl"
     rng = random.Random(args.seed)
+    # Generate one fixed opening suite for the entire tournament. Each opening
+    # is played twice per matchup, with colors reversed on the second game.
+    opening_suite = [make_opening(args, rng) for _ in range(args.games_per_pair // 2)]
     names = list(engines)
     stats: dict[str, dict[str, float]] = defaultdict(lambda: {"wins": 0, "draws": 0, "losses": 0, "points": 0})
     rows: list[dict[str, Any]] = []
@@ -339,9 +378,9 @@ def main() -> int:
                 for right_index in range(left_index + 1, len(names)):
                     left_name, right_name = names[left_index], names[right_index]
                     print(f"\nMatch: {left_name} vs {right_name}")
-                    left_engine = open_engine(left_name, engines[left_name], args.hash_mb)
+                    left_engine = open_engine(left_name, engines[left_name], args.hash_mb, args.startup_timeout)
                     try:
-                        right_engine = open_engine(right_name, engines[right_name], args.hash_mb)
+                        right_engine = open_engine(right_name, engines[right_name], args.hash_mb, args.startup_timeout)
                         try:
                             for game_in_pair in range(args.games_per_pair):
                                 left_is_white = game_in_pair % 2 == 0
@@ -351,7 +390,7 @@ def main() -> int:
                                 white_engine, black_engine = (
                                     (left_engine, right_engine) if left_is_white else (right_engine, left_engine)
                                 )
-                                board = make_opening(args, rng)
+                                board = opening_suite[game_in_pair // 2].copy()
                                 completed += 1
                                 result = play_game(
                                     white_name, black_name, white_engine, black_engine,
@@ -376,13 +415,13 @@ def main() -> int:
                                 })
                                 print(f"  Game {completed}/{total_games}: {white_name} - {black_name} {result}")
                         finally:
-                            right_engine.quit()
+                            shutdown_engine(right_engine, right_name)
                     finally:
-                        left_engine.quit()
+                        shutdown_engine(left_engine, left_name)
     except KeyboardInterrupt:
         print("\nTournament interrupted. Completed games have been saved.")
     except Exception as exc:
-        print(f"\nTournament stopped after {completed} completed games: {exc}", file=sys.stderr)
+        print(f"\nTournament stopped after {completed} completed games: {type(exc).__name__}: {exc!r}", file=sys.stderr)
 
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["engine", "games", "wins", "draws", "losses", "points", "score_percent"])

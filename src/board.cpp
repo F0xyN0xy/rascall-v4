@@ -1,4 +1,5 @@
 #include "board.h"
+#include <algorithm>
 #include "movegen.h"
 #include <sstream>
 #include <iostream>
@@ -64,9 +65,9 @@ bool Board::setFEN(const std::string& fen) {
         if (c == '/') { sq -= 16; continue; }
         if (c >= '1' && c <= '8') { sq += c - '0'; continue; }
         const std::string chars = "PNBRQKpnbrqk";
-        int idx = chars.find(c);
-        if (idx == (int)std::string::npos) return false;
-        putPiece(Piece(idx), sq++);
+        const size_t idx = chars.find(c);
+        if (idx == std::string::npos) return false;
+        putPiece(static_cast<Piece>(idx), sq++);
     }
 
     sideToMove = (side == "b") ? BLACK : WHITE;
@@ -141,6 +142,20 @@ bool Board::isAttacked(int sq, Color by) const {
 
 bool Board::inCheck() const {
     return isAttacked(kingSquare(sideToMove), ~sideToMove);
+}
+
+// Count the current position and matching prior positions within the
+// reversible half-move window. Null moves are search artefacts, not history.
+int Board::repetitionCount() const {
+    int occurrences = 1;
+    const std::size_t reversiblePlies = static_cast<std::size_t>(std::max(0, halfmoveClock));
+    const std::size_t scanCount = std::min(history.size(), reversiblePlies);
+    for (std::size_t offset = 0; offset < scanCount; ++offset) {
+        const UndoInfo& previous = history[history.size() - 1 - offset];
+        if (previous.move == NULL_MOVE) break;
+        if (previous.hash == hash) ++occurrences;
+    }
+    return occurrences;
 }
 
 // ── Make move ─────────────────────────────────────────────────────────────────
@@ -237,7 +252,6 @@ void Board::unmakeMove() {
     castleRights   = ui.castle;
     epSq           = ui.epSq;
     halfmoveClock  = ui.halfmove;
-    hash           = ui.hash;
     if (sideToMove == BLACK) fullmoveNum--;
 
     int from = fromSq(ui.move), to = toSq(ui.move);
@@ -267,6 +281,10 @@ void Board::unmakeMove() {
     } else if (flag == QUEEN_CASTLE) {
         movePiece(makeSquare(3, rankOf(from)), makeSquare(0, rankOf(from)));
     }
+
+    // Piece operations update the Zobrist hash incrementally. Restore the
+    // saved position hash only after all pieces have been put back.
+    hash = ui.hash;
 }
 
 // ── Null move ─────────────────────────────────────────────────────────────────

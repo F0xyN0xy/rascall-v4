@@ -99,11 +99,11 @@ static void packBoard(const Board& board, PackedBoard& pb) {
     for (int p = 0; p < 12; p++) {
         pb.pieces[p] = board.pieces[p];
     }
-    pb.sideToMove = board.sideToMove;
-    pb.castleRights = board.castleRights;
-    pb.epSq = (board.epSq == NO_SQ) ? 64 : board.epSq;
-    pb.halfmoveClock = std::min(board.halfmoveClock, 255);
-    pb.fullmoveNum = board.fullmoveNum;
+    pb.sideToMove = static_cast<uint8_t>(board.sideToMove);
+    pb.castleRights = static_cast<uint8_t>(board.castleRights);
+    pb.epSq = static_cast<uint8_t>((board.epSq == NO_SQ) ? 64 : board.epSq);
+    pb.halfmoveClock = static_cast<uint8_t>(std::clamp(board.halfmoveClock, 0, 255));
+    pb.fullmoveNum = static_cast<uint16_t>(std::clamp(board.fullmoveNum, 0, 65535));
 }
 
 static bool isRepetition(const Board& board) {
@@ -199,6 +199,7 @@ static void workerThread(int threadId, const GensfenOptions& opts,
             lim.movetime = 0;
             lim.softTime = 0;
             lim.useBook = false;
+            lim.useOpponentModel = false;
             
             Engine.stop = false;
             SearchResult sr = Engine.search(board, lim);
@@ -270,9 +271,9 @@ static void workerThread(int threadId, const GensfenOptions& opts,
             } else {
                 // whiteResult = 2 means white won, 0 means black won
                 if (entry.pos.sideToMove == WHITE) {
-                    entry.result = whiteResult; // 2=win, 0=loss
+                    entry.result = static_cast<uint8_t>(whiteResult); // 2=win, 0=loss
                 } else {
-                    entry.result = (whiteResult == 2) ? 0 : 2; // flip
+                    entry.result = static_cast<uint8_t>((whiteResult == 2) ? 0 : 2); // flip
                 }
             }
         }

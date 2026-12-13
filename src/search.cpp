@@ -1,12 +1,14 @@
 #include "search.h"
+#include "training_control.h"
+#include "pv.h"
+#include "opponent_model.h"
+#include "see.h"
 #include <algorithm>
 #include <iostream>
 #include <cstring>
 #include <cstdlib>
 
 Searcher Engine;
-
-static const int PIECE_VAL[7] = { 100, 320, 330, 500, 900, 20000, 0 };
 
 // ── Futility pruning margins ─────────────────────────────────────────────────
 // If static eval + margin < alpha, we can skip quiet moves at this depth
@@ -32,6 +34,7 @@ int Searcher::elapsedMs() const {
 }
 
 bool Searcher::timeUp() const {
+    if (trainingStopRequested()) return true;
     const int limit = timeLimit_.load(std::memory_order_relaxed);
     return limit > 0 && elapsedMs() >= limit;
 }
@@ -56,9 +59,9 @@ static void orderMovesWithBoard(const Board& b, MoveList& ml, Move ttMove, Move 
         Move m = ml.moves[i];
         if (m == ttMove) { scores[i] = 2'000'000; continue; }
         if (isCapture(m)) {
-            int victim   = PIECE_VAL[typeOf(b.mailbox[toSq(m)])];
-            int attacker = PIECE_VAL[typeOf(b.mailbox[fromSq(m)])];
-            scores[i] = 1'000'000 + victim * 10 - attacker;
+            // SEE separates profitable captures from exchanges that lose
+            // material, while retaining captures ahead of ordinary quiets.
+            scores[i] = 1'000'000 + staticExchangeEval(b, m) * 16;
             continue;
         }
         if (m == killers[0]) { scores[i] = 900'000; continue; }
@@ -80,8 +83,16 @@ int Searcher::quiesce(Board& b, int alpha, int beta, int ply) {
         stop = true;
         return 0;
     }
+    selDepth_ = std::max(selDepth_, ply);
     if (ply >= MAX_PLY - 1) return evaluate(b);
     nodes_++;
+    qnodes_++;
+
+    // A claimable threefold requires three occurrences, not merely a second
+    // visit. Treating twofold as a draw can let an opponent force a draw
+    // against a winning position.
+    if (ply > 0 && (b.halfmoveClock >= 100 || b.repetitionCount() >= 3))
+        return 0;
 
     const bool inCheck = b.inCheck();
     if (!inCheck) {
@@ -96,6 +107,10 @@ int Searcher::quiesce(Board& b, int alpha, int beta, int ply) {
     if (inCheck) generateMoves(b, ml);
     else generateCaptures(b, ml);
 
+    // Reuse the main search's ordering so promising captures and known
+    // tactical replies are examined first in quiescence as well.
+    orderMovesWithBoard(b, ml, NULL_MOVE, killers_[ply], history_);
+
     int legalMoves = 0;
     for (int i = 0; i < ml.count; i++) {
         Move m = ml.moves[i];
@@ -108,6 +123,9 @@ int Searcher::quiesce(Board& b, int alpha, int beta, int ply) {
 
         int score = -quiesce(b, -beta, -alpha, ply + 1);
         b.unmakeMove();
+
+        // Do not use a placeholder score from an interrupted quiescence child.
+        if (stop) return 0;
 
         if (score >= beta) return beta;
         if (score > alpha) alpha = score;
@@ -126,8 +144,13 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
     }
     if (stop) return 0;
     nodes_++;
+    selDepth_ = std::max(selDepth_, ply);
 
-    // Start this node's PV as empty. A TT cutoff may leave it empty;
+    // A wide window denotes a PV node. TT moves still order moves there,
+    // but TT scores cannot terminate the principal-variation search.
+    const bool pvNode = (beta - alpha) > 1;
+
+    // Start this node's PV as empty;
     // a searched alpha-improving move will populate it below.
     if (ply < MAX_PLY) pvLen_[ply] = ply;
 
@@ -136,13 +159,8 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
     int mateBeta  = std::min(beta,  MATE_SCORE - ply - 1);
     if (mateAlpha >= mateBeta) return mateAlpha;
 
-    if (ply > 0) {
-        if (b.halfmoveClock >= 100) return 0;
-        int reps = 0;
-        for (int i = (int)b.history.size()-2; i >= 0; i -= 2) {
-            if (b.history[i].hash == b.hash) { reps++; if (reps >= 1) return 0; }
-        }
-    }
+    if (ply > 0 && (b.halfmoveClock >= 100 || b.repetitionCount() >= 3))
+        return 0;
 
     if (depth <= 0) return quiesce(b, alpha, beta, ply);
 
@@ -169,21 +187,19 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
     }
 
     Move ttMove = NULL_MOVE;
-    int ttMateIn = 0;
+    ++ttProbes_;
     TTEntry* tte = TT.probe(b.hash);
     if (tte) {
+        ++ttHits_;
         ttMove = tte->move;
-        ttMateIn = tte->mateIn;
-        if (tte->depth >= depth && ply > 0) {
-            int adjustedScore = tte->score;
-            if (ttMateIn > 0) {
-                adjustedScore = MATE_SCORE - ply - (ttMateIn - 1) * 2;
-            } else if (ttMateIn < 0) {
-                adjustedScore = -MATE_SCORE + ply + (-ttMateIn - 1) * 2;
+        if (!pvNode && tte->depth >= depth && ply > 0) {
+            const int adjustedScore = scoreFromTT(tte->score, ply);
+            if (tte->flag == TT_EXACT ||
+                (tte->flag == TT_LOWER && adjustedScore >= beta) ||
+                (tte->flag == TT_UPPER && adjustedScore <= alpha)) {
+                ++ttCutoffs_;
+                return adjustedScore;
             }
-            if (tte->flag == TT_EXACT) return adjustedScore;
-            if (tte->flag == TT_LOWER && adjustedScore >= beta)  return adjustedScore;
-            if (tte->flag == TT_UPPER && adjustedScore <= alpha) return adjustedScore;
         }
     }
 
@@ -193,6 +209,9 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
         b.makeNullMove();
         int nullScore = -alphaBeta(b, -beta, -beta+1, depth-R-1, ply+1, false);
         b.unmakeNullMove();
+        // An interrupted child search is not a valid score and must not
+        // influence pruning or any transposition-table entry.
+        if (stop) return 0;
         if (nullScore >= beta) return beta;
     }
 
@@ -204,7 +223,6 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
     Move bestMove  = NULL_MOVE;
     int  movesMade = 0;
     TTFlag flag    = TT_UPPER;
-    int  bestMateIn = 0;
 
     // ── FUTILITY PRUNING setup ───────────────────────────────────────────────
     bool canFutilityPrune = false;
@@ -237,14 +255,45 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
         if (movesMade > 4 && depth >= 3 && !inCheck && !isCapture(m) && !isPromo(m)) {
             int R = 1 + (movesMade > 10 ? 1 : 0) + (depth >= 6 ? 1 : 0);
             score = -alphaBeta(b, -alpha-1, -alpha, depth-R-1, ply+1, true);
-            if (score > alpha)
+            if (!stop && score > alpha)
                 score = -alphaBeta(b, -beta, -alpha, depth-1, ply+1, true);
         } else if (movesMade > 1) {
             score = -alphaBeta(b, -alpha-1, -alpha, depth-1, ply+1, true);
-            if (score > alpha && score < beta)
+            if (!stop && score > alpha && score < beta)
                 score = -alphaBeta(b, -beta, -alpha, depth-1, ply+1, true);
         } else {
             score = -alphaBeta(b, -beta, -alpha, depth-1, ply+1, true);
+        }
+
+        // Never use an interrupted child's placeholder score. Restore the
+        // board before propagating the abort, and do not reach any TT store.
+        if (stop) {
+            b.unmakeMove();
+            return 0;
+        }
+
+        // Early-game opponent adaptation: only use repeated, confident
+        // replies from this opponent's profile; normal minimax remains dominant.
+        if (useOpponentModel_ && ply == 0 && b.fullmoveNum <= 20 && !isMateScore(score)) {
+            Move likelyReply = NULL_MOVE;
+            uint32_t frequency = 0, observations = 0;
+            if (Opponent.mostCommonMove(b.hash, likelyReply, frequency, observations) &&
+                observations >= 3 && frequency * 100 >= observations * 60) {
+                MoveList replies;
+                generateMoves(b, replies);
+                for (int j = 0; j < replies.count; ++j) {
+                    if (replies.moves[j] != likelyReply) continue;
+                    b.makeMove(likelyReply);
+                    const bool legalReply =
+                        !b.isAttacked(b.kingSquare(~b.sideToMove), b.sideToMove);
+                    if (legalReply) {
+                        const int expectedReplyScore = evaluate(b);
+                        score = (score * 7 + expectedReplyScore) / 8;
+                    }
+                    b.unmakeMove();
+                    break;
+                }
+            }
         }
 
         b.unmakeMove();
@@ -252,7 +301,6 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
         if (score > bestScore) {
             bestScore = score;
             bestMove = m;
-            bestMateIn = scoreToMateIn(score, ply + 1);
         }
         if (score > alpha) {
             alpha = score;
@@ -281,7 +329,8 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
                 killers_[ply][1] = killers_[ply][0];
                 killers_[ply][0] = m;
             }
-            TT.store(b.hash, bestScore, bestMove, depth, TT_LOWER, bestMateIn);
+            ++ttStores_;
+            TT.store(b.hash, scoreToTT(bestScore, ply), bestMove, depth, TT_LOWER);
             return score;
         }
     }
@@ -290,16 +339,18 @@ int Searcher::alphaBeta(Board& b, int alpha, int beta, int depth, int ply, bool 
     if (movesMade == 0) {
         if (inCheck) {
             int mateScore = -MATE_SCORE + ply;
-            int mateIn = scoreToMateIn(mateScore, ply);
-            TT.store(b.hash, mateScore, NULL_MOVE, depth, TT_EXACT, mateIn);
+            ++ttStores_;
+            TT.store(b.hash, scoreToTT(mateScore, ply), NULL_MOVE, depth, TT_EXACT);
             return mateScore;
         } else {
-            TT.store(b.hash, 0, NULL_MOVE, depth, TT_EXACT, 0);
+            ++ttStores_;
+            TT.store(b.hash, 0, NULL_MOVE, depth, TT_EXACT);
             return 0;
         }
     }
 
-    TT.store(b.hash, bestScore, bestMove, depth, flag, bestMateIn);
+    ++ttStores_;
+    TT.store(b.hash, scoreToTT(bestScore, ply), bestMove, depth, flag);
     return bestScore;
 }
 
@@ -341,7 +392,13 @@ SearchResult Searcher::search(Board& b, const SearchLimits& lim) {
         timeLimit_.store(lim.movetime, std::memory_order_relaxed);
         softLimit_.store(lim.softTime, std::memory_order_relaxed);
     }
-    nodes_     = 0;
+    nodes_ = 0;
+    qnodes_ = 0;
+    ttProbes_ = 0;
+    ttHits_ = 0;
+    ttCutoffs_ = 0;
+    ttStores_ = 0;
+    selDepth_ = 0;
     // The caller owns the stop flag so an immediate UCI stop cannot be lost.
     std::memset(killers_, 0, sizeof(killers_));
     std::memset(history_, 0, sizeof(history_));
@@ -349,10 +406,17 @@ SearchResult Searcher::search(Board& b, const SearchLimits& lim) {
     std::fill(pvLen_, pvLen_ + MAX_PLY, 0);
 
     TT.newSearch();
+    useOpponentModel_ = lim.useOpponentModel;
+
+    // Seed root move ordering with the book recommendation. The engine still
+    // searches the position and may reject the book move if another move scores better.
+    if (lim.bookMove != NULL_MOVE) {
+        TT.store(b.hash, 0, lim.bookMove, 0, TT_UPPER);
+        ++ttStores_;
+    }
 
     SearchResult result;
     Move bestMove = NULL_MOVE;
-    int bestMateIn = 0;
     int prevScore = 0;
     const int baseSoftLimit = lim.softTime;
     const int hardLimit = lim.movetime;
@@ -361,6 +425,7 @@ SearchResult Searcher::search(Board& b, const SearchLimits& lim) {
     int stableBestMoveIterations = 0;
 
     for (int depth = 1; depth <= lim.depth; depth++) {
+        selDepth_ = 0;
         // Check soft limit BEFORE starting new depth
         if (depth > 2 && shouldStopEarly() && bestMove != NULL_MOVE) {
             if (!isMateScore(prevScore) && !isMateScore(-prevScore)) {
@@ -384,6 +449,10 @@ SearchResult Searcher::search(Board& b, const SearchLimits& lim) {
         // Keep the best move from the last fully completed iteration instead.
         if (stop || timeUp()) break;
 
+        // A TT cutoff can end a child search without populating its PV row.
+        // Complete the line from exact TT entries, validating every move.
+        pvLen_[0] = extendPvFromTT(b, pv_[0], pvLen_[0], MAX_PLY);
+
         prevScore = score;
 
         // The root PV is authoritative for the completed iteration. It is
@@ -392,14 +461,18 @@ SearchResult Searcher::search(Board& b, const SearchLimits& lim) {
             bestMove = pv_[0][0];
             result.ponderMove = pvLen_[0] > 1 ? pv_[0][1] : NULL_MOVE;
         }
-        TTEntry* tte = TT.probe(b.hash);
-        if (tte) bestMateIn = tte->mateIn;
 
         result.bestMove = bestMove;
         result.score    = score;
         result.depth    = depth;
-        result.nodes    = nodes_;
-        result.mateIn   = bestMateIn;
+        result.nodes     = nodes_;
+        result.qnodes    = qnodes_;
+        result.selDepth  = selDepth_;
+        result.ttProbes  = ttProbes_;
+        result.ttHits    = ttHits_;
+        result.ttCutoffs = ttCutoffs_;
+        result.ttStores  = ttStores_;
+        result.mateIn    = scoreToMateIn(score, 0);
 
         auto now = std::chrono::steady_clock::now();
         int ms   = elapsedMs();
@@ -432,12 +505,13 @@ SearchResult Searcher::search(Board& b, const SearchLimits& lim) {
         // === BUILD INFO LINE AS SINGLE STRING ===
         std::string infoLine = "info depth " + std::to_string(depth);
 
-        if (bestMateIn != 0) {
-            infoLine += " score mate " + std::to_string(bestMateIn);
+        if (result.mateIn != 0) {
+            infoLine += " score mate " + std::to_string(result.mateIn);
         } else {
             infoLine += " score cp " + std::to_string(score);
         }
 
+        infoLine += " seldepth " + std::to_string(result.selDepth);
         infoLine += " nodes " + std::to_string(nodes_);
         infoLine += " nps " + std::to_string(nps);
         infoLine += " time " + std::to_string(ms);
@@ -452,13 +526,17 @@ SearchResult Searcher::search(Board& b, const SearchLimits& lim) {
         }
 
         std::cout << infoLine << std::endl;
+        std::cout << "info string searchstats qnodes=" << result.qnodes
+                  << " ttprobes=" << result.ttProbes
+                  << " tthits=" << result.ttHits
+                  << " ttcutoffs=" << result.ttCutoffs
+                  << " ttstores=" << result.ttStores << std::endl;
 
         // Stop if forced mate found
-        if (bestMateIn > 0 && bestMateIn <= (depth + 1) / 2) {
+        if (result.mateIn > 0 && result.mateIn <= (depth + 1) / 2) {
             break;
         }
     }
 
-    result.mateIn = bestMateIn;
     return result;
 }

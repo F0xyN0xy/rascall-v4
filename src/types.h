@@ -22,23 +22,36 @@ inline bool isMateScore(int score) {
     return std::abs(score) >= MATE_SCORE - MATE_DIST_MAX;
 }
 
-// Convert internal score to "mate in N" (positive = we win, negative = we lose)
-// score = MATE_SCORE - ply_distance, where ply_distance = ply + (mateIn-1)*2
+// Convert a root-relative mate score to a distance from the current node.
+// Positive = this side mates; negative = this side is mated.
 inline int scoreToMateIn(int score, int ply) {
-    if (score > 0 && score >= MATE_SCORE - MATE_DIST_MAX) {
-        return (MATE_SCORE - score + 1) / 2;
-    }
-    if (score < 0 && score <= -MATE_SCORE + MATE_DIST_MAX) {
-        return -((MATE_SCORE + score) / 2);
-    }
+    if (score >= MATE_SCORE - MATE_DIST_MAX)
+        return (MATE_SCORE - score - ply + 1) / 2;
+    if (score <= -MATE_SCORE + MATE_DIST_MAX)
+        return -((MATE_SCORE + score - ply) / 2);
     return 0;
 }
 
-// Convert "mate in N" to internal score at given ply
+// Convert a mate distance from the current node to a root-relative score.
 inline int mateInToScore(int mateIn, int ply) {
-    if (mateIn > 0) return MATE_SCORE - ply - (mateIn - 1) * 2;
-    if (mateIn < 0) return -MATE_SCORE + ply + (-mateIn - 1) * 2;
+    if (mateIn > 0) return MATE_SCORE - ply - (mateIn * 2 - 1);
+    if (mateIn < 0) return -MATE_SCORE + ply + (-mateIn * 2);
     return 0;
+}
+
+// Normalize mate scores before storing them in the transposition table.
+// This makes the stored value independent of the ply at which it was found.
+inline int scoreToTT(int score, int ply) {
+    if (score >= MATE_SCORE - MATE_DIST_MAX) return score + ply;
+    if (score <= -MATE_SCORE + MATE_DIST_MAX) return score - ply;
+    return score;
+}
+
+// Restore a transposition-table score for the current search ply.
+inline int scoreFromTT(int score, int ply) {
+    if (score >= MATE_SCORE - MATE_DIST_MAX) return score - ply;
+    if (score <= -MATE_SCORE + MATE_DIST_MAX) return score + ply;
+    return score;
 }
 
 // ── Colors ───────────────────────────────────────────────────────────────────

@@ -6,11 +6,29 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 
 PgnRecorder GameRecorder;
 
+void PgnRecorder::setOutputDirectory(const std::filesystem::path& directory) {
+    outputDirectory_ = directory;
+    activePath_ = outputDirectory_ / "active-game.pgn";
+    rawDirectory_ = outputDirectory_ / "raw";
+}
+
 namespace {
+std::string escapePgnTag(const std::string& value) {
+    std::string escaped;
+    escaped.reserve(value.size());
+    for (char ch : value) {
+        if (ch == '\\' || ch == '"') escaped += '\\';
+        if (ch == '\n' || ch == '\r') escaped += ' ';
+        else escaped += ch;
+    }
+    return escaped;
+}
+
 bool legalMove(Board& board, Move move) {
     MoveList moves;
     generateMoves(board, moves);
@@ -79,6 +97,11 @@ std::string sanFor(Board& board, Move move) {
 }
 }
 
+void PgnRecorder::setPlayers(const std::string& white, const std::string& black) {
+    whiteName_ = white.empty() ? "White" : white;
+    blackName_ = black.empty() ? "Black" : black;
+}
+
 void PgnRecorder::reset(const std::string& startFen) {
     startFen_ = startFen;
     result_ = "*";
@@ -108,38 +131,49 @@ std::string PgnRecorder::makePgn() const {
 #endif
     std::ostringstream out;
     out << "[Event \"Rascall V4 game\"]\n"
-        << "[Site \"Unknown\"]\n"
+        << "[Site \"Cute Chess\"]\n"
         << "[Date \"" << std::put_time(&tm, "%Y.%m.%d") << "\"]\n"
-        << "[Round \"-\"]\n[White \"Unknown\"]\n[Black \"Unknown\"]\n";
+        << "[Round \"-\"]\n[White \"" << escapePgnTag(whiteName_) << "\"]\n"
+        << "[Black \"" << escapePgnTag(blackName_) << "\"]\n";
     if (!standard) out << "[SetUp \"1\"]\n[FEN \"" << startFen_ << "\"]\n";
     out << "[Result \"" << result_ << "\"]\n\n";
     Board board;
     board.setFEN(startFen_);
     for (std::size_t i = 0; i < sanMoves_.size(); ++i) {
-        if (i % 2 == 0) out << (i / 2 + 1) << ". ";
-        else if (i == 1) out << "";
-        out << sanMoves_[i] << ' ';
+        if (i % 2 == 0) {
+            if (i != 0) out << '\n';
+            out << (i / 2 + 1) << ". ";
+        }
+        out << sanMoves_[i];
+        if (i % 2 == 0 && i + 1 < sanMoves_.size()) out << ' ';
     }
+    if (!sanMoves_.empty()) out << '\n';
     out << result_ << "\n";
     return out.str();
 }
 
 void PgnRecorder::saveActive() const {
     try {
-        std::filesystem::create_directories("games/raw");
-        const std::string temp = activePath_ + ".tmp";
+        std::filesystem::create_directories(rawDirectory_);
+        const std::string temp = activePath_.string() + ".tmp";
         {
             std::ofstream file(temp, std::ios::binary | std::ios::trunc);
-            if (!file) return;
+            if (!file) { std::cerr << "[PGN] Cannot open temporary file for writing\n"; return; }
             file << makePgn();
             file.flush();
-            if (!file) return;
+            if (!file) { std::cerr << "[PGN] Write failed\n"; return; }
         }
         std::error_code ec;
-        std::filesystem::remove(activePath_, ec);
         std::filesystem::rename(temp, activePath_, ec);
-    } catch (...) {
-        // Recording must never interrupt UCI communication or engine search.
+        if (ec) {
+            ec.clear();
+            std::filesystem::remove(activePath_, ec);
+            ec.clear();
+            std::filesystem::rename(temp, activePath_, ec);
+        }
+        if (ec) std::cerr << "[PGN] Save failed: " << ec.message() << '\n';
+    } catch (const std::exception& e) {
+        std::cerr << "[PGN] Save failed: " << e.what() << '\n';
     }
 }
 
@@ -147,19 +181,24 @@ void PgnRecorder::finish() {
     if (sanMoves_.empty()) return;
     saveActive();
     try {
-        std::filesystem::create_directories("games/raw");
+        std::filesystem::create_directories(rawDirectory_);
         const auto now = std::chrono::system_clock::now().time_since_epoch();
         const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
-        std::filesystem::path target = std::filesystem::path("games/raw") /
+        std::filesystem::path target = rawDirectory_ /
             ("rascall-" + std::to_string(stamp) + ".pgn");
         std::error_code ec;
+        if (!std::filesystem::exists(activePath_)) { std::cerr << "[PGN] Active game file is missing\n"; return; }
         std::filesystem::rename(activePath_, target, ec);
         if (ec) {
             std::filesystem::copy_file(activePath_, target,
                 std::filesystem::copy_options::overwrite_existing, ec);
             if (!ec) std::filesystem::remove(activePath_, ec);
         }
-    } catch (...) {
+        if (ec) { std::cerr << "[PGN] Archive failed: " << ec.message() << '\n'; return; }
+        std::cerr << "[PGN] Saved game: " << target.string() << '\n';
+    } catch (const std::exception& e) {
+        std::cerr << "[PGN] Archive failed: " << e.what() << '\n';
+        return;
     }
     sanMoves_.clear();
     startFen_.clear();

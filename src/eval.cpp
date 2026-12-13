@@ -3,6 +3,7 @@
 #include <fstream>
 #include <algorithm>
 #include <iostream>
+#include <filesystem>
 
 static U64 fileMask(int file) { return 0x0101010101010101ULL << file; }
 
@@ -154,7 +155,6 @@ static int egPstValue(PieceType pt, Color c, int sq) {
 static int evalPawns(const Board& b, Color c, int phase) {
     int score = 0;
     U64 pawns = b.pieceBB(c, PAWN);
-    U64 allPawns = b.pieceBB(WHITE, PAWN) | b.pieceBB(BLACK, PAWN);
     // Charge once for each extra pawn on a file, not once for every pawn there.
     for (int f = 0; f < 8; ++f) {
         const int count = popcount(pawns & fileMask(f));
@@ -450,13 +450,97 @@ int evaluate(const Board& b) {
     return score;
 }
 
-// ── Weight persistence ────────────────────────────────────────────────────────
-void EvalWeights::save(const std::string& path) const {
-    std::ofstream f(path, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(this), sizeof(*this));
+// ── Versioned, validated weight persistence ──────────────────────────────────
+// The file is intentionally text-based: it is portable across compiler versions
+// and cannot silently load an old raw-struct dump with a different layout.
+bool EvalWeights::save(const std::string& path) const {
+    namespace fs = std::filesystem;
+    const fs::path target(path);
+    std::error_code ec;
+    if (!target.parent_path().empty())
+        fs::create_directories(target.parent_path(), ec);
+    if (ec) return false;
+
+    const fs::path temporary = target.string() + ".tmp";
+    {
+        std::ofstream f(temporary, std::ios::trunc);
+        if (!f) return false;
+        f << "RASCALL_EVAL_WEIGHTS 2\n";
+        f << "material";
+        for (int value : material) f << ' ' << value;
+        f << "\npawns " << doubledPawnPenalty << ' ' << isolatedPawnPenalty;
+        f << "\npassed";
+        for (int value : passedPawnBonus) f << ' ' << value;
+        f << "\nmobility";
+        for (int value : mobilityBonus) f << ' ' << value;
+        f << "\nking_shield " << kingShieldBonus << "\n";
+        f.flush();
+        if (!f) {
+            f.close();
+            fs::remove(temporary, ec);
+            return false;
+        }
+    }
+
+    // Windows does not replace an existing destination with rename().
+    fs::remove(target, ec);
+    ec.clear();
+    fs::rename(temporary, target, ec);
+    if (ec) {
+        fs::remove(temporary, ec);
+        return false;
+    }
+    return true;
 }
 
-void EvalWeights::load(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (f) f.read(reinterpret_cast<char*>(this), sizeof(*this));
+bool EvalWeights::load(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) return false;
+
+    EvalWeights loaded;
+    std::string magic, label;
+    int version = 0;
+    if (!(f >> magic >> version) ||
+        magic != "RASCALL_EVAL_WEIGHTS" || version != 2)
+        return false;
+
+    if (!(f >> label) || label != "material") return false;
+    for (int& value : loaded.material)
+        if (!(f >> value)) return false;
+
+    if (!(f >> label) || label != "pawns" ||
+        !(f >> loaded.doubledPawnPenalty >> loaded.isolatedPawnPenalty))
+        return false;
+
+    if (!(f >> label) || label != "passed") return false;
+    for (int& value : loaded.passedPawnBonus)
+        if (!(f >> value)) return false;
+
+    if (!(f >> label) || label != "mobility") return false;
+    for (int& value : loaded.mobilityBonus)
+        if (!(f >> value)) return false;
+
+    if (!(f >> label) || label != "king_shield" ||
+        !(f >> loaded.kingShieldBonus))
+        return false;
+
+    f >> std::ws;
+    if (!f.eof()) return false;
+
+    // Reject malformed or implausible values instead of corrupting evaluation.
+    for (int i = 0; i < 5; ++i)
+        if (loaded.material[i] < 50 || loaded.material[i] > 2000) return false;
+    if (loaded.material[KING] < 10000 || loaded.material[KING] > 30000) return false;
+    if (loaded.doubledPawnPenalty < -500 || loaded.doubledPawnPenalty > 0 ||
+        loaded.isolatedPawnPenalty < -500 || loaded.isolatedPawnPenalty > 0)
+        return false;
+    for (int value : loaded.passedPawnBonus)
+        if (value < 0 || value > 1000) return false;
+    for (int value : loaded.mobilityBonus)
+        if (value < -100 || value > 100) return false;
+    if (loaded.kingShieldBonus < -200 || loaded.kingShieldBonus > 200)
+        return false;
+
+    *this = loaded;
+    return true;
 }

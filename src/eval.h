@@ -17,8 +17,8 @@ struct EvalWeights {
     // King safety
     int kingShieldBonus     = 10;
 
-    void save(const std::string& path) const;
-    void load(const std::string& path);
+    bool save(const std::string& path) const;
+    bool load(const std::string& path);
 };
 
 extern EvalWeights EW;

@@ -10,6 +10,7 @@ CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 compile_commands.json
+__pycache__/
 
 # Compiled binaries and intermediate files
 *.exe
@@ -47,6 +48,8 @@ Thumbs.db
 desktop.ini
 
 # Local tournament configuration and generated match data
-/tournament-results/
+/tournaments/
 /tools/tournament/engines.local.json
 /games/
+/training/
+/opponents/

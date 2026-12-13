@@ -1,106 +1,97 @@
-# UCI Tournament Runner
+# Rascall UCI Tournament Runner
 
-This tool runs round-robin games between local UCI chess engines. It is intended for repeatable strength comparisons and collecting positions for later analysis; it does **not** automatically train or improve an engine.
+Runs round-robin matches between the Rascall executables in the Release directory and any additional UCI engines you register. It saves PGNs, per-move data, and standings. It does **not** train or modify an engine.
 
 ## Requirements
 
 - Python 3.10+
-- A working UCI executable for each engine
-- Rascall V4 built in Release mode
-- Stockfish 19 (optional, but recommended as an external reference)
+- `python-chess`
+- Working UCI engine executables
 
 From the repository root in PowerShell:
 
-\`\`\`powershell
+```powershell
 py -m pip install -r tools/tournament/requirements.txt
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-\`\`\`
+cmake --build .\build-msvc --config Release --parallel
+```
 
-## Configure Stockfish
+## Automatic Rascall discovery
 
-The runner reads the Stockfish executable from the \`STOCKFISH_PATH\` environment variable. This keeps machine-specific paths out of the repository.
+By default, the runner scans:
 
-For the Stockfish 19 installation used on the development machine:
+`build-msvc\Release\`
 
-\`\`\`powershell
-$env:STOCKFISH_PATH = "$HOME\Documents\stockfish\stockfish-windows-x86-64-universal.exe"
-\`\`\`
+It automatically registers executables matching `rascall-v*.exe`, for example:
 
-If that file is not in that location, set the variable to the actual executable path.
+- `rascall-v4.exe`
+- `rascall-v4-baseline.exe`
+- Future versioned builds such as `rascall-v5.exe`
 
-Rascall V4 is discovered automatically in \`build\Release\rascall-v4.exe\`, \`build\rascall-v4.exe\`, or the repository root.
+Test executables such as `rascall-see-tests.exe` are not included. Other files and folders are ignored.
 
-## Add Rascall V1, V2 and V3
+Keep each engine's required runtime files available in its expected working directory. For the current Rascall builds, the runner launches executables with the repository root as their working directory, so files such as `book.bin` and weight files are resolved consistently. The tournament disables supported book and opponent-model options. Pondering is left to `python-chess`, which manages that UCI option automatically. Each engine gets up to 60 seconds to complete its UCI startup handshake by default; increase this with `--startup-timeout` if an engine needs longer to initialize.
 
-The runner accepts additional executables without requiring them to be copied into this repository. Pass each one as a \`NAME=PATH\` argument:
+To scan another folder:
 
-\`\`\`powershell
-py tools/tournament/run_tournament.py \`
-  --engine "Rascall V1=C:\path\to\rascall-v1.exe" \`
-  --engine "Rascall V2=C:\path\to\rascall-v2.exe" \`
-  --engine "Rascall V3=C:\path\to\rascall-v3.exe"
-\`\`\`
+```powershell
+py tools/tournament/run_tournament.py --release-dir .\some-other-release
+```
 
-Replace those example paths with the actual executable locations. You can also store paths in a local JSON file and pass it with \`--engine-config\`:
+List detected engines:
 
-\`\`\`json
-{
-  "Rascall V1": "C:\\path\\to\\rascall-v1.exe",
-  "Rascall V2": "C:\\path\\to\\rascall-v2.exe",
-  "Rascall V3": "C:\\path\\to\\rascall-v3.exe"
-}
-\`\`\`
-
-Then run with \`--engine-config .\my-engines.json\`. Do not commit a machine-specific config file.
-
-List the engines the runner can currently find:
-
-\`\`\`powershell
+```powershell
 py tools/tournament/run_tournament.py --list-engines
-\`\`\`
+```
 
-## First test: small tournament
+## Add other engines
 
-Start with a small run before launching hundreds of games:
+You can add Stockfish or other UCI engines by path:
 
-\`\`\`powershell
-py tools/tournament/run_tournament.py \`
-  --games-per-pair 4 \`
-  --tc 60 \`
-  --inc 1 \`
-  --seed 20261112
-\`\`\`
+```powershell
+py tools/tournament/run_tournament.py --engine "Stockfish=C:\path\to\stockfish.exe"
+```
 
-The default tournament settings are 20 games per pairing at 180+5. Each pairing alternates colors. For an even number of games, both engines play the same number of games as White and Black.
+You can also register several engines using `--engine NAME=PATH`, or supply a local JSON file with `--engine-config .\my-engines.json`. Machine-specific config files should not be committed.
 
-## Opening positions
+## First smoke tournament
 
-Without an opening PGN, the runner uses a seeded random legal opening sequence (8 plies by default). This gives reproducible variety, but random legal openings are not a substitute for a curated opening suite.
+Start small:
 
-To use positions from a PGN collection:
+```powershell
+py tools/tournament/run_tournament.py --games-per-pair 4 --tc 30 --inc 0 --seed 20261213 --startup-timeout 60
+```
 
-\`\`\`powershell
+The number of games per pairing must be even. Each pair of games uses the **same starting position**, with colors reversed in the second game. The same seeded opening suite is reused for every engine pairing. This makes comparisons fairer than generating a different random opening for each game.
+
+Defaults are 20 games per pairing at 180+5. For strength testing, keep the time control, seed, release directory, and opening PGN fixed across runs. Four games are only a smoke test, not a meaningful strength estimate.
+
+## Opening suite
+
+Without an opening PGN, the runner generates a deterministic suite of random legal positions using `--seed` and `--opening-plies`.
+
+For a curated opening suite:
+
+```powershell
 py tools/tournament/run_tournament.py --opening-pgn .\openings.pgn --opening-plies 12
-\`\`\`
+```
 
-The runner samples positions from the early part of each PGN game, up to the requested ply. Keep the opening collection fixed when comparing engine versions.
+Keep the PGN file fixed when comparing versions. The runner samples usable positions from it once per tournament and reuses them for every pairing.
 
-## Output
+## Results
 
-Every run creates timestamped files under \`tournament-results\`:
+Each run creates a timestamped folder entry under `tournaments\results\`:
 
-- \`tournament-*.pgn\`: complete games with move comments containing reported depth, evaluation and principal variation.
-- \`results-*.csv\`: wins, draws, losses, points and score percentage per engine.
-- \`moves-*.jsonl\`: one record per move, including the pre-move FEN, move, depth, evaluation and PV. This is useful for later position analysis.
+- `tournament-*.pgn`: games, with move comments containing reported depth, evaluation, and principal variation.
+- `results-*.csv`: wins, draws, losses, points, and score percentage per engine.
+- `moves-*.jsonl`: pre-move FEN, move, depth, evaluation, and PV for each move.
 
-The runner disables supported opening-book and pondering options where possible, so the opening positions come from the tournament setup and the games are comparable.
+The runner saves completed games if interrupted with Ctrl+C.
 
-## Important testing notes
+## Interpreting results
 
-- Use the same time control, opening PGN, seed and hardware conditions for comparisons.
-- Alternate colors and use enough games; a four-game test is only a smoke test, not a reliable strength estimate.
-- Keep a separate set of positions/openings for final validation so tuning does not overfit the test suite.
-- Stockfish is a reference opponent, not ground truth for every position. Analyze disagreements and tactical errors rather than blindly copying its moves.
-- The move evaluations are the engines' own reported scores. Different engines can use different evaluation scales, so do not compare raw centipawn numbers as if they were calibrated identically.
-- The runner does not modify engine source, weights or evaluation parameters.
+- Alternate colors and use the same opening suite.
+- Run enough games. Small samples have substantial uncertainty.
+- Keep a separate opening suite for final validation so tuning does not overfit the tournament openings.
+- Stockfish is a useful reference opponent, not ground truth for every position.
+- Engine centipawn scores are not necessarily calibrated the same way, so compare game outcomes rather than raw evaluations.
+- A tournament result is evidence, not proof, of a small strength improvement. Repeat important comparisons and report uncertainty.

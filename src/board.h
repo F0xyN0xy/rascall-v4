@@ -51,6 +51,7 @@ public:
     U64  attackersTo(int sq, U64 occupied) const;
     bool inCheck()   const;
     bool isAttacked(int sq, Color byColor) const;
+    int repetitionCount() const;
 
     // ── Perft (for debugging move generation) ─────────────────────────────────
     uint64_t perft(int depth);

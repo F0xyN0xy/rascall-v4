@@ -7,7 +7,6 @@ U64 PAWN_ATTACKS[2][64];
 void initAttacks() {
     for (int sq = 0; sq < 64; sq++) {
         int r = rankOf(sq), f = fileOf(sq);
-        U64 b = bit(sq);
 
         // Knight
         U64 kn = 0;

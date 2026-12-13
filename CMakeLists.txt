@@ -19,6 +19,7 @@ set(SOURCES
     src/search.cpp
     src/uci.cpp
     src/pgn_recorder.cpp
+    src/opponent_model.cpp
     src/rl.cpp
     src/book.cpp
     src/gensfen.cpp
@@ -54,8 +55,49 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 
+include(CTest)
+
 find_package(Threads REQUIRED)
 target_link_libraries(rascall-v4 PRIVATE Threads::Threads)
+
+if(BUILD_TESTING)
+    add_executable(rascall-hash-tests
+        tests/hash_consistency.cpp
+        src/bitboard.cpp
+        src/board.cpp
+        src/movegen.cpp
+    )
+    target_include_directories(rascall-hash-tests PRIVATE src)
+    add_test(NAME hash-consistency COMMAND rascall-hash-tests)
+
+    add_executable(rascall-mate-score-tests
+        tests/mate_score.cpp
+    )
+    target_include_directories(rascall-mate-score-tests PRIVATE src)
+    add_test(NAME mate-score-consistency COMMAND rascall-mate-score-tests)
+
+    add_executable(rascall-pv-tests
+        tests/pv_reconstruction.cpp
+        src/bitboard.cpp
+        src/board.cpp
+        src/movegen.cpp
+    )
+    target_include_directories(rascall-pv-tests PRIVATE src)
+    add_test(NAME pv-reconstruction COMMAND rascall-pv-tests)
+
+    add_executable(rascall-tt-tests tests/tt_generation.cpp)
+    target_include_directories(rascall-tt-tests PRIVATE src)
+    add_test(NAME tt-generation COMMAND rascall-tt-tests)
+
+    add_executable(rascall-see-tests
+        tests/see.cpp
+        src/bitboard.cpp
+        src/board.cpp
+        src/movegen.cpp
+    )
+    target_include_directories(rascall-see-tests PRIVATE src)
+    add_test(NAME static-exchange-evaluation COMMAND rascall-see-tests)
+endif()
 
 # Link-time optimization
 include(CheckIPOSupported)

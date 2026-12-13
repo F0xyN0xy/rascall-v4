@@ -214,20 +214,35 @@ Move strToMove(Board& b, const std::string& s) {
     if (s.size() < 4) return NULL_MOVE;
     int from = parseSquare(s.substr(0,2));
     int to   = parseSquare(s.substr(2,2));
-    MoveList ml; generateMoves(b, ml);
-    for (int i = 0; i < ml.count; i++) {
+    if (from == NO_SQ || to == NO_SQ) return NULL_MOVE;
+
+    MoveList ml;
+    generateMoves(b, ml);
+    for (int i = 0; i < ml.count; ++i) {
         Move m = ml.moves[i];
-        if (fromSq(m)==from && toSq(m)==to) {
-            if (isPromo(m)) {
-                if (s.size() < 5) continue;
-                char pc = s[4];
-                PieceType pt = promoType(m);
-                if (pc=='n'&&pt==KNIGHT) return m;
-                if (pc=='b'&&pt==BISHOP) return m;
-                if (pc=='r'&&pt==ROOK)   return m;
-                if (pc=='q'&&pt==QUEEN)  return m;
-            } else return m;
+        if (fromSq(m) != from || toSq(m) != to) continue;
+
+        if (isPromo(m)) {
+            if (s.size() < 5) continue;
+            const char pc = s[4];
+            const PieceType pt = promoType(m);
+            if (!((pc == 'n' && pt == KNIGHT) ||
+                  (pc == 'b' && pt == BISHOP) ||
+                  (pc == 'r' && pt == ROOK) ||
+                  (pc == 'q' && pt == QUEEN)))
+                continue;
+        } else if (s.size() > 4) {
+            continue;
         }
+
+        // UCI position commands must not introduce pseudo-legal moves that
+        // leave the moving side's king in check.
+        Board test = b;
+        test.makeMove(m);
+        if (test.isAttacked(test.kingSquare(~test.sideToMove), test.sideToMove))
+            continue;
+
+        return m;
     }
     return NULL_MOVE;
 }

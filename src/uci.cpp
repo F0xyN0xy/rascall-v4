@@ -2,6 +2,7 @@
 #include "movegen.h"
 #include "gensfen.h"
 #include "pgn_recorder.h"
+#include "opponent_model.h"
 #include <algorithm>
 #include <string>
 #include <iostream>
@@ -9,6 +10,8 @@
 #include <thread>
 #include <fstream>
 #include <chrono>
+#include <set>
+#include <utility>
 
 // ── Global state ──────────────────────────────────────────────────────────────
 static Board gBoard;
@@ -19,8 +22,17 @@ static int ponderHardTime = 0;
 static SearchLimits currentLimits;
 static bool useBook = true;
 static bool usePonder = true;
+static bool useOpponentModel = true;
+static int configuredDepth = 0; // 0 = no fixed depth cap
+static Color engineColor = WHITE;
+static bool engineColorKnown = false;
+static std::string pgnOpponentName = "Opponent";
+static std::string uciOpponentName;
+static std::set<std::pair<uint64_t, Move>> observedOpponentMoves;
 
 // ── Parse position ────────────────────────────────────────────────────────────
+static std::string inferTerminalResult(const Board& position);
+
 static void parsePosition(const std::string& line) {
     std::istringstream ss(line);
     std::string token;
@@ -45,11 +57,51 @@ static void parsePosition(const std::string& line) {
         if (token == "moves") continue;
         Move m = strToMove(gBoard, token);
         if (m != NULL_MOVE) {
+            if (engineColorKnown && gBoard.sideToMove != engineColor &&
+                gBoard.fullmoveNum <= 20) {
+                const auto key = std::make_pair(gBoard.hash, m);
+                if (observedOpponentMoves.insert(key).second)
+                    Opponent.recordMove(gBoard.hash, m);
+            }
             GameRecorder.append(gBoard, m);
             gBoard.makeMove(m);
         }
     }
     GameRecorder.saveActive();
+    if (GameRecorder.hasMoves()) {
+        const std::string result = inferTerminalResult(gBoard);
+        if (result != "*") GameRecorder.setResult(result);
+    }
+}
+
+static std::string inferTerminalResult(const Board& position) {
+    Board board = position;
+    MoveList moves;
+    generateMoves(board, moves);
+
+    bool hasLegalMove = false;
+    for (int i = 0; i < moves.count; ++i) {
+        board.makeMove(moves.moves[i]);
+        const bool legal =
+            !board.isAttacked(board.kingSquare(~board.sideToMove), board.sideToMove);
+        board.unmakeMove();
+        if (legal) {
+            hasLegalMove = true;
+            break;
+        }
+    }
+
+    if (!hasLegalMove) {
+        if (!board.inCheck()) return "1/2-1/2";
+        return board.sideToMove == WHITE ? "0-1" : "1-0";
+    }
+
+    // Only infer automatic draw rules. Threefold and the 50-move rule are
+    // claimable, so reaching their thresholds alone does not prove a result.
+    if (board.halfmoveClock >= 150 || board.repetitionCount() >= 5)
+        return "1/2-1/2";
+
+    return "*";
 }
 
 // ── FAST game phase estimate (no movegen!) ────────────────────────────────────
@@ -187,7 +239,10 @@ static void startSearch(const SearchLimits& lim) {
 
         // A stop during the first iteration can leave the search without a PV.
         // UCI still requires a bestmove response, so return a legal fallback.
-        if (bestMove == NULL_MOVE) bestMove = firstLegalMove(searchBoard);
+        // Validate the root result before returning it to the GUI. A stale
+        // or corrupted PV/TT move must never be played.
+        if (bestMove == NULL_MOVE || !isLegalMove(searchBoard, bestMove))
+            bestMove = firstLegalMove(searchBoard);
 
         if (bestMove == NULL_MOVE) {
             std::cout << "bestmove 0000" << std::endl;
@@ -202,6 +257,11 @@ static void startSearch(const SearchLimits& lim) {
             std::cout << "bestmove " << moveToStr(bestMove);
             if (reply != NULL_MOVE) std::cout << " ponder " << moveToStr(reply);
             std::cout << std::endl;
+            // Keep the internal board and PGN in sync even if this move ends
+            // the game and the GUI never sends another position command.
+            GameRecorder.append(searchBoard, bestMove);
+            GameRecorder.saveActive();
+            gBoard.makeMove(bestMove);
         }
     });
 }
@@ -214,6 +274,18 @@ static void parseGo(const std::string& line) {
     ss >> token; // "go"
 
     SearchLimits lim;
+    lim.depth = configuredDepth > 0 ? configuredDepth : MAX_PLY;
+    lim.useOpponentModel = useOpponentModel;
+    if (!engineColorKnown) {
+        engineColor = gBoard.sideToMove;
+        engineColorKnown = true;
+    }
+    const std::string opponentName = !uciOpponentName.empty()
+        ? uciOpponentName
+        : (Opponent.name() == "default" ? pgnOpponentName : Opponent.name());
+    GameRecorder.setPlayers(
+        engineColor == WHITE ? "Rascall v4" : opponentName,
+        engineColor == BLACK ? "Rascall v4" : opponentName);
     int wtime = 0, btime = 0, winc = 0, binc = 0, movestogo = 0;
     bool doPonder = false;
     bool depthSet = false;
@@ -232,18 +304,14 @@ static void parseGo(const std::string& line) {
 
     doPonder = doPonder && usePonder;
 
-    // === INSTANT BOOK MOVE — NO SEARCH THREAD AT ALL ===
+    // Probe the opening book, but do not return an instant move. Instead,
+    // use it as the first root-search candidate so Rascall still evaluates
+    // the position before choosing its move.
     if (useBook && !doPonder && !lim.infinite && lim.movetime == 0 && !depthSet) {
         Move bookMove = Book.probe(gBoard);
-        if (bookMove != NULL_MOVE) {
-            std::cout << "info depth 1 score cp 0 nodes 1 time 0 pv " 
-                      << moveToStr(bookMove) << std::endl;
-            std::cout << "bestmove " << moveToStr(bookMove) << std::endl;
-            std::cout.flush();
-            return; // DONE — no thread started, no delay
-        }
+        if (bookMove != NULL_MOVE && isLegalMove(gBoard, bookMove))
+            lim.bookMove = bookMove;
     }
-    // ===
 
     // Time management
     if (!lim.movetime && !lim.infinite && !depthSet) {
@@ -289,7 +357,12 @@ static void parseGo(const std::string& line) {
 
 // ── Main UCI loop ─────────────────────────────────────────────────────────────
 void uciLoop() {
-    EW.load("weights.bin");
+    if (!EW.load("weights.bin")) {
+        if (EW.load("weights.best.bin"))
+            std::cerr << "[Weights] Loaded best checkpoint as active weights\n";
+        else
+            std::cerr << "[Weights] No valid weight file; using built-in defaults\n";
+    }
 
     if (!Book.loadPolyglot("book.bin")) {
         std::cerr << "info string No external book, using built-in repertoire\n";
@@ -312,6 +385,9 @@ void uciLoop() {
             std::cout << "option name BookFile type string default book.bin" << std::endl;
             std::cout << "option name UseBook type check default true" << std::endl;
             std::cout << "option name Ponder type check default true" << std::endl;
+            std::cout << "option name OpponentName type string default default" << std::endl;
+            std::cout << "option name UCI_Opponent type string default none" << std::endl;
+            std::cout << "option name UseOpponentModel type check default true" << std::endl;
             std::cout << "uciok" << std::endl;
         }
         else if (cmd == "isready") {
@@ -319,7 +395,14 @@ void uciLoop() {
         }
         else if (cmd == "ucinewgame") {
             stopSearch();
+            Opponent.save();
+            if (GameRecorder.hasMoves()) {
+                const std::string finalResult = inferTerminalResult(gBoard);
+                if (finalResult != "*") GameRecorder.setResult(finalResult);
+            }
             GameRecorder.finish();
+            observedOpponentMoves.clear();
+            engineColorKnown = false;
             TT.clear();
             gBoard.setStartPos();
             isPondering = false;
@@ -328,11 +411,20 @@ void uciLoop() {
         }
         else if (cmd == "setoption") {
             stopSearch();
-            std::string name, val;
-            ss >> name; // "name"
-            ss >> name; // actual name
-            ss >> val;  // "value"
-            ss >> val;  // actual value
+            std::string marker, name;
+            ss >> marker >> name;
+            std::string remainder;
+            std::getline(ss, remainder);
+            const std::size_t valuePos = remainder.find("value");
+            std::string value = valuePos == std::string::npos
+                ? std::string() : remainder.substr(valuePos + 5);
+            const auto first = value.find_first_not_of(" \t");
+            value = first == std::string::npos ? std::string() : value.substr(first);
+            if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+                value = value.substr(1, value.size() - 2);
+            std::string val;
+            std::istringstream valueStream(value);
+            valueStream >> val;
             if (name == "Hash") {
                 int mb = std::stoi(val);
                 TT.resize(mb);
@@ -349,8 +441,30 @@ void uciLoop() {
                 usePonder = (val == "true");
             }
             else if (name == "Depth") {
-                int d = std::stoi(val);
-                if (d > 0) currentLimits.depth = d;
+                const int d = std::stoi(val);
+                if (d >= 0 && d <= 64) {
+                    configuredDepth = d;
+                    currentLimits.depth = d > 0 ? d : MAX_PLY;
+                }
+            }
+            else if (name == "UseOpponentModel") {
+                useOpponentModel = (val == "true");
+            }
+            else if (name == "OpponentName") {
+                Opponent.setName(value);
+                pgnOpponentName = value.empty() || value == "default" ? "Opponent" : value;
+                observedOpponentMoves.clear();
+                std::cerr << "[Opponent] Profile: " << Opponent.name() << '\n';
+            }
+            else if (name == "UCI_Opponent") {
+                std::istringstream opponentStream(value);
+                std::string title, rating;
+                opponentStream >> title >> rating;
+                std::getline(opponentStream, uciOpponentName);
+                const auto firstNameChar = uciOpponentName.find_first_not_of(" \t");
+                if (firstNameChar == std::string::npos) uciOpponentName.clear();
+                else uciOpponentName = uciOpponentName.substr(firstNameChar);
+                if (uciOpponentName == "none") uciOpponentName.clear();
             }
         }
         else if (cmd == "position") {
@@ -370,32 +484,48 @@ void uciLoop() {
                 Engine.setTimeLimits(ponderSoftTime, ponderHardTime);
             }
         }
-        else if (cmd == "game_result") {
+        else if (cmd == "game_result" || cmd == "gameover") {
+            stopSearch();
             std::string result;
             ss >> result;
-            GameRecorder.setResult(result);
+            if (result == "win") result = engineColor == WHITE ? "1-0" : "0-1";
+            else if (result == "lose") result = engineColor == WHITE ? "0-1" : "1-0";
+            else if (result == "draw") result = "1/2-1/2";
+            if ((result.empty() || result == "*") && GameRecorder.hasMoves())
+                result = inferTerminalResult(gBoard);
+            if (result != "*" && GameRecorder.hasMoves()) GameRecorder.setResult(result);
+            GameRecorder.finish();
+            Opponent.save();
         }
         else if (cmd == "quit") {
             isPondering = false;
             stopSearch();
+            Opponent.save();
+            if (GameRecorder.hasMoves()) {
+                const std::string finalResult = inferTerminalResult(gBoard);
+                if (finalResult != "*") GameRecorder.setResult(finalResult);
+            }
             GameRecorder.finish();
             break;
         }
         else if (cmd == "perft") {
+            stopSearch();
             int depth = 5;
             ss >> depth;
             gBoard.print();
             auto t0 = std::chrono::steady_clock::now();
             uint64_t nodes = gBoard.perft(depth);
             auto t1 = std::chrono::steady_clock::now();
-            int ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1-t0).count();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             std::cout << "Perft(" << depth << ") = " << nodes
                       << "  time: " << ms << "ms";
         }
         else if (cmd == "display") {
+            stopSearch();
             gBoard.print();
         }
         else if (cmd == "train") {
+            stopSearch();
             int iters = 50, depth = 4, games = 10;
             ss >> iters >> depth >> games;
             Trainer.cfg.iterations = iters;
@@ -405,10 +535,12 @@ void uciLoop() {
             Trainer.train(iters);
         }
         else if (cmd == "eval") {
+            stopSearch();
             gBoard.print();
             std::cout << "Static eval: " << evaluate(gBoard) << " cp";
         }
         else if (cmd == "gensfen") {
+            stopSearch();
             GensfenOptions opts;
             std::string value;
 

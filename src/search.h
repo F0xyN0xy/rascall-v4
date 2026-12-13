@@ -13,6 +13,8 @@ struct SearchLimits {
     int  softTime  = 0;       // Soft limit (can stop if eval stable)
     bool infinite  = false;
     bool useBook   = true;
+    bool useOpponentModel = true;
+    Move bookMove = NULL_MOVE; // Preferred root move from the opening book
     bool ponder    = false;
 };
 
@@ -22,6 +24,12 @@ struct SearchResult {
     int  score     = 0;
     int  depth     = 0;
     uint64_t nodes = 0;
+    uint64_t qnodes = 0;
+    uint64_t ttProbes = 0;
+    uint64_t ttHits = 0;
+    uint64_t ttCutoffs = 0;
+    uint64_t ttStores = 0;
+    int  selDepth = 0;
     int  mateIn    = 0;       // 0 = no mate, +N = mate in N for side to move
     int  timeMs    = 0;
 };
@@ -36,11 +44,18 @@ public:
 
 private:
     uint64_t nodes_ = 0;
+    uint64_t qnodes_ = 0;
+    uint64_t ttProbes_ = 0;
+    uint64_t ttHits_ = 0;
+    uint64_t ttCutoffs_ = 0;
+    uint64_t ttStores_ = 0;
+    int selDepth_ = 0;
     std::atomic<int64_t> startTimeNs_{0};
     std::atomic<int> timeLimit_{0};    // Hard limit; updated safely on ponderhit
     std::atomic<int> softLimit_{0};    // Soft limit; updated safely on ponderhit
     int elapsedMs() const;
     mutable bool timeUpCached_ = false; // throttled timeUp() result, refreshed every 2048 nodes
+    bool useOpponentModel_ = true;
     int       bestScoreRoot_ = 0;
     int       prevBestScore_ = -INF;
     bool      stableEval_ = false;
